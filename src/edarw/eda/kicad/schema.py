@@ -390,9 +390,9 @@ class Symbol(PositionAngle):
         matrix = EuclidianMatrix.rotation(self._angle)
         match self._mirror:
             case 'x':
-                matrix = matrix.x_mirror
-            case 'y':
                 matrix = matrix.y_mirror
+            case 'y':
+                matrix = matrix.x_mirror
         p = v * matrix + self
         return PinPosition(self, pin.number, pin.name, p.x, p.y)
 
@@ -815,7 +815,7 @@ class KiCadSchema(Sexpression):
     _logger = _module_logger.getChild('KiCadSchema')
 
     GROUND_SYMBOLS = (
-        # 'spice-ngspice:0',
+        'Simulation_SPICE:0',
         'power:GND',
     )
 
@@ -898,7 +898,6 @@ class KiCadSchema(Sexpression):
 
         for sexpr in cdr(s_data):
             _car_value = car_value(sexpr)
-            print(_car_value, type(_car_value))
             match _car_value:
                 case 'version':
                     # ('version', 20210406)
@@ -973,7 +972,7 @@ class KiCadSchema(Sexpression):
                     # )
                     _, d = self.to_dict(sexpr)
                     name = self.sattr(d)
-                    global_label = GlobalLabel(name, *d['at'])
+                    global_label = GlobalLabel(name, *d['at'][:2])
                     self._global_labels.append(global_label)
                 case 'hierarchical_label':
                     # (hierarchical_label "W3" (shape input) (at 228.6 50.8 0)
@@ -982,7 +981,7 @@ class KiCadSchema(Sexpression):
                     # )
                     _, d = self.to_dict(sexpr)
                     name = self.sattr(d)
-                    hierarchical_label = HierarchicalLabel(name, *d['at'])
+                    hierarchical_label = HierarchicalLabel(name, *d['at'][:2])
                     self._hierarchical_labels.append(hierarchical_label)
                 case 'symbol':
                     self._on_symbol(sexpr)
@@ -1153,66 +1152,79 @@ class KiCadSchema(Sexpression):
     ##############################################
 
     def _make_netlist(self) -> None:
-        # Find the ground
-        ground = Net(0)
-        for symbol in self._symbols:
-            if symbol.lib_name in self.GROUND_SYMBOLS:
-                self._logger.info(f"Symbol {symbol.reference} is ground")
-                ground.link(symbol.first_pin)
+        """Connect wires, pins and same-sheet labels without merging crossings."""
+        Net.NETS = []
+        Net.MAP = {}
+        Net.UUID = 0
+        wires = list(self._wires)
+        pins = [pin for symbol in self._symbols for pin in symbol.pins]
+        labels = [*self._labels, *self._global_labels, *self._hierarchical_labels]
+        items = [*wires, *pins, *labels]
+        parent = list(range(len(items)))
 
-        # Match on wire items
-        for on_wire_items in (
-                self._no_connections,
-                self._labels,
-                self._global_labels,
-                self._hierarchical_labels,
-        ):
-            for _ in on_wire_items:
-                _.match_wires(self._wires)
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
 
-        # Match wires
-        for wire1, wire2 in pairwise(self._wires):
-            wire1.match_extremities(wire2)
-        for junction in self._junctions:
-            junction.match_wires(self._wires)
+        def join(i, j):
+            parent[find(i)] = find(j)
 
-        # Assing a net to labels and assign wires recursively
-        for label in self._labels:
+        for i, wire in enumerate(wires):
+            for j in range(i):
+                other = wires[j]
+                if (wire.contains(other.start) or wire.contains(other.end)
+                        or other.contains(wire.start) or other.contains(wire.end)):
+                    join(i, j)
+            for junction in self._junctions:
+                if wire.contains(junction):
+                    for j, other in enumerate(wires[:i]):
+                        if other.contains(junction):
+                            join(i, j)
+        wire_count = len(wires)
+        for offset, point in enumerate([*pins, *labels], start=wire_count):
+            for i, wire in enumerate(wires):
+                if wire.contains(point):
+                    join(offset, i)
+            for previous in range(wire_count, offset):
+                if point == items[previous]:
+                    join(offset, previous)
+
+        names = {}
+        for offset, label in enumerate(labels, start=wire_count + len(pins)):
             if label.name:
-                label.make_net()
-        # and to unassigned wires
-        for wire in self._wires:
-            if wire._net is None:  # note: .net check for None
-                wire.net = Net()
-
-        # Assign a net to pins
+                if label.name in names:
+                    join(offset, names[label.name])
+                else:
+                    names[label.name] = offset
         for symbol in self._symbols:
-            symbol.match_pin_with_wire(self._wires)
-            symbol.match_pin_with_pin(self._symbols)
+            if symbol.lib_name.startswith('power:') and symbol.lib_name != 'power:PWR_FLAG' and symbol._pins:
+                pin = symbol.first_pin
+                index = next(i for i, item in enumerate(items) if item is pin)
+                if symbol.value in names:
+                    join(index, names[symbol.value])
+                else:
+                    names[symbol.value] = index
 
-        # Check all wire have a net
-        for _ in self._wires:
-            if _._net is None:  # note: .net check for None
-                raise NameError(f"Wire {_.id} is unassigned")
-
-        # Assign remaining ids
+        grouped = {}
+        for i in range(len(items)):
+            grouped.setdefault(find(i), []).append(i)
+        net_by_root = {}
+        ground_roots = {find(next(i for i, item in enumerate(items) if item is symbol.first_pin))
+                        for symbol in self._symbols if symbol.lib_name in self.GROUND_SYMBOLS}
+        if len(ground_roots) > 1:
+            raise ValueError('Disconnected ground symbols')
+        for root, indexes in grouped.items():
+            group_names = sorted(name for name, i in names.items() if find(i) == root)
+            name = 0 if root in ground_roots else (group_names[0] if group_names else None)
+            net = Net(name)
+            net_by_root[root] = net
+            for name in group_names:
+                Net.MAP[name] = net
+            for index in indexes:
+                net.link(items[index])
         Net.assign_ids()
-
-        # print('-'*100)
-        # print("Nets")
-        # for net in Net.NETS:
-        #     print(net)
-        #     ids = [_.id for _ in net._items if isinstance(_, Wire)]
-        #     if ids:
-        #         print(f"  wires={ids}")
-        #     ids = [_.full_name for _ in net._items if isinstance(_, PinPosition)]
-        #     if ids:
-        #         print(f"  pins={ids}")
-        # print()
-        # print("Wires")
-        # for wire in self._wires:
-        #     print(f"Wire {wire.id} {wire.net}")
-        # print('-'*100)
 
     ##############################################
 
