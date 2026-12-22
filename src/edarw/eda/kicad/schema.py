@@ -1185,7 +1185,7 @@ class KiCadSchema(Sexpression):
         wire_count = len(wires)
         for offset, point in enumerate([*pins, *labels], start=wire_count):
             for i, wire in enumerate(wires):
-                if wire.contains(point):
+                if wire.match_position(point) or wire.contains(point):
                     join(offset, i)
             for previous in range(wire_count, offset):
                 if point == items[previous]:

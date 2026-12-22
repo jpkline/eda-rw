@@ -38,6 +38,14 @@ class ConnectivityTests(unittest.TestCase):
         self.assertIs(wires[0].net, wires[1].net)
         self.assertEqual(wires[1].net.id, 0)
 
+    def test_pin_at_endpoint_with_roundoff_is_connected(self):
+        lib = SymbolLib('test')
+        lib.add_pin(1, 'pin', 0, -7.62)
+        symbol = Symbol(lib, 234.95, 39.37, 0, 1, reference='U1')
+        wire = Wire(0, (234.95, 46.99), (234.95, 48.26))
+        self.schema([wire], symbols=[symbol])._make_netlist()
+        self.assertIs(symbol.first_pin.net, wire.net)
+
     def test_crossings_only_join_at_junction(self):
         for with_junction in (False, True):
             wires = [Wire(0, (-1, 0), (1, 0)), Wire(1, (0, -1), (0, 1))]
